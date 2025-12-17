@@ -1,6 +1,6 @@
 -- @description Track Volume Pan & Automation Save/Restore (ReaImGui)
 -- @author Taras Umanskiy
--- @version 1.4.1
+-- @version 1.4.2
 -- @provides [main] .
 -- @link https://github.com/Tarasmetal/ReaScripts
 -- @donation https://vk.com/Tarasmetal
@@ -21,7 +21,7 @@
 --  + Добавлена кнопка быстрого отката (Undo).
 --  + Нативный байпас FX без изменения пользовательского выделения треков и жесткой привязки к SWS.
 
-local SCRIPT_TITLE = "Track Snapshots & Reset by Taras Umanskiy v1.4.1"
+local SCRIPT_TITLE = "Track Snapshots & Reset by Taras Umanskiy v1.4.2"
 local EXT_SECTION = "TRS_TRACK_MIX_SNAP"
 
 -- Проверка наличия ReaImGui

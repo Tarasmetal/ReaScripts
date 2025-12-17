@@ -1,11 +1,14 @@
--- @description Playback Playlist: project region playlists (ReaImGui)
+-- @description Playback Playlist: project region playlists (native GUI)
 -- @author Taras Umanskiy
--- @version 1.30
+-- @version 1.33
 -- @provides [main] .
 -- @link http://vk.com/tarasmetal
 -- @donation https://vk.com/Tarasmetal
--- @about Requires ReaImGui. Playlists are stored in PlaybackList beside the project file.
+-- @about Native REAPER gfx interface, no extensions required. Playlists are stored in PlaybackList beside the project file.
 -- @changelog
+--   v.1.33 + Индикатор входящих MIDI сообщений в верхней кнопке MIDI: зелёная вспышка при получении любого события.
+--   v.1.32 + Плавное сглаживание углов кнопок и панелей с субпиксельным покрытием и кэшированием формы скруглений.
+--   v.1.31 + Нативный GUI на gfx без библиотек: тёмная тема, панель регионов, прокрутка, перетаскивание, транспорт, MIDI Learn и сохранение окна.
 --   v.1.30 + Управление с клавиатуры: вверх/вниз — выбор региона, Enter — Play/Stop, Ctrl — пауза/возобновление.
 --   v.1.29 + Следующий и предыдущий регион только выделяются; Play запускает выбранный регион вручную.
 --   v.1.28 + MIDI Learn для Play, Stop, Pause, следующего и предыдущего региона; сохранение назначений Note/CC.
@@ -34,15 +37,9 @@
 --   v.1.5 + Кнопка Project regions открывает и закрывает боковое окно регионов слева от плейлиста.
 
 
-local version = 1.30
+local version = '1.33'
 
 local r = reaper
-if not r.ImGui_CreateContext then
-  r.MB('Install ReaImGui via ReaPack to run Playback Playlist.', 'Playback Playlist', 0)
-  return
-end
-
-local ctx = r.ImGui_CreateContext('Playback Playlist ' .. version .. '')
 local playlists = {}
 local selected = 1
 local playing = false
@@ -59,15 +56,7 @@ local last_position
 local storage_error
 local show_regions = false
 local next_playlist_id = 1
-local name_drafts = {}
-local editing_name_id
-local select_new_tab_id
-local name_input_active = false
 local keyboard_ctrl_was_down = false
-local keyboard_enter_was_down = false
-local keyboard_up_was_down = false
-local keyboard_down_was_down = false
-local keyboard_keypad_enter_was_down = false
 local keyboard_owns_focus = false
 
 local get_recent_midi = r.GetRecentInputEvent or r.MIDI_GetRecentInputEvent
@@ -81,6 +70,7 @@ local midi_actions = {
 }
 local midi_map, midi_cc_high = {}, {}
 local midi_learning
+local midi_received_at
 local last_midi_event = get_recent_midi and get_recent_midi(0) or 0
 for _, action in ipairs(midi_actions) do
   local status, number = r.GetExtState(midi_section, action.id):match('^(%d+),(%d+)$')
@@ -418,6 +408,7 @@ local function poll_midi()
   local newest = get_recent_midi(0)
   if not newest or newest == last_midi_event then return end
   if newest == 0 then last_midi_event = 0; midi_cc_high = {}; return end
+  midi_received_at = r.time_precise()
   local events = {}
   -- The API exposes newest events first. Find the previous event by its ID,
   -- rather than subtracting IDs, so counter wrap/reset also works.
@@ -458,52 +449,204 @@ local function poll_midi()
   end
 end
 
-local function draw_midi_settings()
-  if not r.ImGui_CollapsingHeader(ctx, 'MIDI') then return end
-  if not get_recent_midi then
-    r.ImGui_TextWrapped(ctx, 'MIDI Learn requires REAPER 7.03 or newer.')
-    return
+local function move_item(items, from, to)
+  if from == to then return end
+  local item = table.remove(items, from)
+  table.insert(items, to, item)
+  for _, playlist in ipairs(playlists) do
+    if playlist.items == items and playlist.selected_step then
+      local index = playlist.selected_step
+      if index == from then index = to
+      elseif from < index and to >= index then index = index - 1
+      elseif from > index and to <= index then index = index + 1 end
+      playlist.selected_step = index
+    end
   end
-  r.ImGui_TextWrapped(ctx, 'Click Learn, then press a MIDI note or CC button. Enable input for control messages in REAPER MIDI Devices.')
-  for _, action in ipairs(midi_actions) do
-    r.ImGui_PushID(ctx, action.id)
-    local learning = midi_learning == action.id
-    if learning then
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0xFFFF00FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x000000FF)
-    end
-    if r.ImGui_Button(ctx, learning and 'Cancel' or 'Learn') then
-      midi_learning = not learning and action.id or nil
-      -- Ignore events received before Learn was clicked.
-      last_midi_event = get_recent_midi(0) or 0
-    end
-    if learning then r.ImGui_PopStyleColor(ctx, 2) end
-    r.ImGui_SameLine(ctx)
-    if r.ImGui_SmallButton(ctx, 'x') then
-      midi_map[action.id] = nil
-      if midi_learning == action.id then midi_learning = nil end
-      r.DeleteExtState(midi_section, action.id, true)
-    end
-    if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Remove MIDI assignment') end
-    r.ImGui_SameLine(ctx)
-    local map = midi_map[action.id]
-    local assignment = map and string.format('Ch %d %s %d', (map.status & 0x0F) + 1,
-      (map.status & 0xF0) == 0x90 and 'Note' or 'CC', map.number) or 'Not assigned'
-    r.ImGui_Text(ctx, action.label .. ': ' .. (learning and 'Waiting for MIDI...' or assignment))
-    r.ImGui_PopID(ctx)
-  end
-  r.ImGui_Separator(ctx)
+  stop_playlist(false)
+  save()
 end
 
-local function input_name(label, playlist)
-  r.ImGui_SetNextItemWidth(ctx, r.ImGui_GetContentRegionAvail(ctx) * 2 / 3)
-  local draft = name_drafts[playlist.id] or playlist.name
-  local changed, value = r.ImGui_InputText(ctx, label, draft)
-  name_input_active = r.ImGui_IsItemActive(ctx)
-  if changed then name_drafts[playlist.id] = value end
-  if not r.ImGui_IsItemDeactivatedAfterEdit(ctx) then return end
-  value = name_drafts[playlist.id] or playlist.name
-  name_drafts[playlist.id] = nil
+-- All drawing and input use REAPER's built-in gfx API.
+local ui_section = 'trs_Playback_Playlist_GUI'
+local ui = {
+  scroll = {}, scale = 1, mouse_x = 0, mouse_y = 0, previous_cap = 0,
+  widgets = {}, show_midi = false, key_down = {}, follow_selection = true,
+}
+local colors = {
+  background = 0x13161D, panel = 0x1B202A, raised = 0x252C39,
+  hover = 0x303A4B, border = 0x343D4F, text = 0xE9EDF5,
+  muted = 0x929EB3, faint = 0x66738A, accent = 0xEEC46A,
+  accent_dark = 0x342F25, blue = 0x8CADF7, selected = 0x28374E,
+  red = 0xEF7E87, red_dark = 0x3A252E, green = 0x8ED6B3,
+}
+
+local function clamp(value, low, high)
+  return math.max(low, math.min(value, high))
+end
+
+local function set_color(color, alpha)
+  gfx.set(((color >> 16) & 255) / 255, ((color >> 8) & 255) / 255,
+    (color & 255) / 255, alpha or 1)
+end
+
+local function rect(x, y, w, h, color)
+  if w <= 0 or h <= 0 then return end
+  set_color(color)
+  local s = ui.scale
+  gfx.rect(x * s, y * s, w * s, h * s, 1)
+end
+
+local corner_cache = {}
+
+local function corner_rows(radius)
+  if corner_cache[radius] then return corner_cache[radius] end
+  local rows = {}
+  for y = 0, radius - 1 do
+    local row = { inset = radius, edge = {} }
+    for x = 0, radius - 1 do
+      local coverage = 0
+      -- Integrate horizontal pixel coverage over eight vertical subpixels.
+      for sample = 0, 7 do
+        local dy = radius - (y + (sample + 0.5) / 8)
+        local boundary = radius - math.sqrt(math.max(0, radius * radius - dy * dy))
+        coverage = coverage + clamp(x + 1 - boundary, 0, 1) / 8
+      end
+      if coverage >= 1 then row.inset = x; break end
+      if coverage > 0 then row.edge[#row.edge + 1] = { x = x, alpha = coverage } end
+    end
+    rows[y + 1] = row
+  end
+  corner_cache[radius] = rows
+  return rows
+end
+
+local function card(x, y, w, h, color, radius)
+  if w <= 0 or h <= 0 then return end
+  local s = ui.scale
+  local left, top = math.floor(x * s + 0.5), math.floor(y * s + 0.5)
+  local width = math.floor((x + w) * s + 0.5) - left
+  local height = math.floor((y + h) * s + 0.5) - top
+  if width <= 0 or height <= 0 then return end
+  local rad = math.max(0, math.min(math.floor((radius or 7) * s + 0.5), width // 2, height // 2))
+  set_color(color)
+  if rad == 0 then gfx.rect(left, top, width, height, 1); return end
+  if height > rad * 2 then gfx.rect(left, top + rad, width, height - rad * 2, 1) end
+  for index, row in ipairs(corner_rows(rad)) do
+    local upper, lower = top + index - 1, top + height - index
+    set_color(color)
+    if width > row.inset * 2 then
+      gfx.rect(left + row.inset, upper, width - row.inset * 2, 1, 1)
+      gfx.rect(left + row.inset, lower, width - row.inset * 2, 1, 1)
+    end
+    for _, pixel in ipairs(row.edge) do
+      set_color(color, pixel.alpha)
+      local lx, rx = left + pixel.x, left + width - pixel.x - 1
+      gfx.rect(lx, upper, 1, 1, 1)
+      gfx.rect(rx, upper, 1, 1, 1)
+      gfx.rect(lx, lower, 1, 1, 1)
+      gfx.rect(rx, lower, 1, 1, 1)
+    end
+  end
+  set_color(color)
+end
+
+local function font(index)
+  gfx.setfont(index or 1)
+end
+
+local function fit_label(value, width)
+  local text = tostring(value):gsub('[\r\n\t]', ' ')
+  if width <= 0 then return '' end
+  if gfx.measurestr(text) / ui.scale <= width then return text end
+  if gfx.measurestr('...') / ui.scale > width then return '' end
+  while #text > 0 and gfx.measurestr(text .. '...') / ui.scale > width do
+    -- Remove one whole UTF-8 character, including malformed imported names.
+    local index = #text
+    while index > 1 and text:byte(index) >= 128 and text:byte(index) < 192 do
+      index = index - 1
+    end
+    text = text:sub(1, index - 1)
+  end
+  return text .. '...'
+end
+
+local function text(value, x, y, w, h, color, index, align)
+  font(index)
+  value = fit_label(value, w)
+  set_color(color or colors.text)
+  local tw, th = gfx.measurestr(value)
+  local dx = align == 'right' and w - tw / ui.scale
+    or align == 'center' and (w - tw / ui.scale) / 2 or 0
+  gfx.x, gfx.y = (x + dx) * ui.scale, (y + (h - th / ui.scale) / 2) * ui.scale
+  gfx.drawstr(value)
+end
+
+local function inside(x, y, w, h)
+  return ui.mouse_x >= x and ui.mouse_x < x + w
+    and ui.mouse_y >= y and ui.mouse_y < y + h
+end
+
+local function widget(id, x, y, w, h, callback, tip, kind, data)
+  local item = { id = id, x = x, y = y, w = w, h = h, callback = callback,
+    kind = kind, data = data }
+  ui.widgets[#ui.widgets + 1] = item
+  local hovered = inside(x, y, w, h)
+  if hovered and tip then ui.tip = tip end
+  return hovered
+end
+
+local function icon(kind, x, y, color)
+  local s = ui.scale
+  set_color(color)
+  if kind == 'play' then
+    gfx.triangle((x - 4) * s, (y - 6) * s, (x - 4) * s, (y + 6) * s, (x + 6) * s, y * s)
+  elseif kind == 'pause' then
+    rect(x - 5, y - 6, 3, 12, color); rect(x + 2, y - 6, 3, 12, color)
+  elseif kind == 'stop' then
+    rect(x - 5, y - 5, 10, 10, color)
+  elseif kind == 'next' or kind == 'previous' then
+    local direction = kind == 'next' and 1 or -1
+    gfx.triangle((x - 5 * direction) * s, (y - 5) * s,
+      (x - 5 * direction) * s, (y + 5) * s, (x + 3 * direction) * s, y * s)
+    rect(x + (direction == 1 and 4 or -6), y - 5, 2, 10, color)
+  end
+end
+
+local function button(id, label, x, y, w, h, callback, options)
+  local opts = options or {}
+  local hovered = false
+  if not opts.disabled then
+    hovered = widget(id, x, y, w, h, callback, opts.tip)
+  end
+  local bg = opts.active and colors.accent_dark or colors.raised
+  if opts.primary then bg = hovered and 0xF8D78C or colors.accent
+  elseif hovered then bg = colors.hover end
+  if opts.danger and hovered then bg = colors.red_dark end
+  if ui.active and ui.active.id == id and ui.left_down then bg = colors.selected end
+  card(x, y, w, h, bg, 5)
+  local fg = opts.disabled and colors.faint or opts.primary and colors.background
+    or opts.danger and colors.red or opts.active and colors.accent or colors.text
+  if opts.icon then
+    icon(opts.icon, x + (label == '' and w / 2 or 18), y + h / 2, fg)
+    if label ~= '' then text(label, x + 33, y, w - 39, h, fg, 1) end
+  else
+    text(label, x + 7, y, w - 14, h, fg, 1, 'center')
+  end
+end
+
+local function reset_input()
+  ui.active, ui.drag, ui.bar_drag = nil, nil, nil
+  ui.previous_cap = gfx.mouse_cap
+  keyboard_owns_focus = false
+  keyboard_ctrl_was_down = false
+  ui.key_down = {}
+end
+
+local function rename_playlist(playlist)
+  if not playlist or not storage_path() then return end
+  local ok, value = r.GetUserInputs('Rename playlist', 1, 'Name:,extrawidth=180', playlist.name)
+  reset_input()
+  if not ok or value == playlist.name then return end
   local filename = filename_for(value)
   if not filename or filename_taken(filename, playlist) then
     storage_error = 'Invalid or duplicate playlist name.'
@@ -528,327 +671,472 @@ local function input_name(label, playlist)
   save()
 end
 
-local function move_item(items, from, to)
-  if from == to then return end
-  local item = table.remove(items, from)
-  table.insert(items, to, item)
-  for _, playlist in ipairs(playlists) do
-    if playlist.items == items and playlist.selected_step then
-      local index = playlist.selected_step
-      if index == from then index = to
-      elseif from < index and to >= index then index = index - 1
-      elseif from > index and to <= index then index = index + 1 end
-      playlist.selected_step = index
-    end
-  end
+local function new_playlist()
+  local directory, separator = storage_path()
+  if not directory then return end
+  local name, filename
+  repeat
+    name = 'Playlist ' .. next_playlist_id
+    filename = filename_for(name)
+    next_playlist_id = next_playlist_id + 1
+    local file = io.open(playlist_file(directory, separator, filename), 'rb')
+    if file then file:close()
+    elseif not filename_taken(filename) then break end
+  until false
+  playlists[#playlists + 1] = { id = next_playlist_id - 1, filename = filename, name = name, items = {} }
+  selected = #playlists
+  ui.follow_selection = true
+  stop_playlist(false)
+  if save() then rename_playlist(playlists[selected]) end
+end
+
+local function remove_entry(playlist, index)
+  if not playlist or not playlist.items[index] then return end
+  table.remove(playlist.items, index)
+  local current = playlist.selected_step or 1
+  if index < current then current = current - 1 end
+  playlist.selected_step = math.max(1, math.min(current, #playlist.items))
   stop_playlist(false)
   save()
 end
 
-local duration_gap = 8
-
-local function fit_label(text, width)
-  if r.ImGui_CalcTextSize(ctx, text) <= width then return text end
-  if width < r.ImGui_CalcTextSize(ctx, '...') then return '' end
-  while #text > 0 and r.ImGui_CalcTextSize(ctx, text .. '...') > width do
-    local start = utf8.offset(text, -1)
-    text = start and text:sub(1, start - 1) or ''
-  end
-  return text .. '...'
-end
-
-local function draw(list)
-  draw_midi_settings()
-  if not storage_path() then
-    r.ImGui_Text(ctx, 'Save the REAPER project to enable playlists.')
-    return
-  end
-  if storage_error then r.ImGui_Text(ctx, storage_error) end
-  if r.ImGui_BeginTabBar(ctx, 'Playlists') then
-    for index, playlist in ipairs(playlists) do
-      local flags = playlist.id == select_new_tab_id and r.ImGui_TabItemFlags_SetSelected() or 0
-      local visible = r.ImGui_BeginTabItem(ctx, playlist.name .. '###playlist_' .. playlist.id, nil, flags)
-      if r.ImGui_IsItemClicked(ctx, 1) then editing_name_id = playlist.id end
-      if visible then selected = index; r.ImGui_EndTabItem(ctx) end
-    end
-    r.ImGui_EndTabBar(ctx)
-    select_new_tab_id = nil
-  end
-  if r.ImGui_Button(ctx, 'New playlist') then
-    local name, filename
-    repeat
-      name = 'Playlist ' .. next_playlist_id
-      filename = filename_for(name)
-      next_playlist_id = next_playlist_id + 1
-      local directory, separator = storage_path()
-      local file = io.open(playlist_file(directory, separator, filename), 'rb')
-      if file then file:close() else break end
-    until false
-    playlists[#playlists + 1] = { id = next_playlist_id - 1, filename = filename, name = name, items = {} }
-    selected = #playlists
-    editing_name_id = playlists[selected].id
-    select_new_tab_id = editing_name_id
-    stop_playlist(false)
-    save()
-  end
-  r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, 'Project regions') then
-    show_regions = not show_regions
-  end
-  local playlist = playlists[selected]
-  if not playlist then return end
-  if editing_name_id == playlist.id then input_name('Name', playlist) end
-  if r.ImGui_Button(ctx, 'Delete playlist') then
-    stop_playlist(false)
-    local directory, separator = storage_path()
-    local path = playlist_file(directory, separator, playlist.filename)
-    local removed, err = os.remove(path)
-    if not removed then
-      storage_error = 'Cannot delete playlist file: ' .. tostring(err)
-      return
-    end
-    table.remove(playlists, selected)
-    name_drafts[playlist.id] = nil
-    if editing_name_id == playlist.id then editing_name_id = nil end
-    selected = math.max(1, selected - 1)
-    storage_error = nil
-    return
-  end
-  r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, 'Clear') then
+local function playlist_menu(playlist)
+  gfx.x, gfx.y = ui.mouse_x * ui.scale, ui.mouse_y * ui.scale
+  local choice = gfx.showmenu('Rename playlist|Clear entries||Delete playlist')
+  reset_input()
+  if choice == 1 then rename_playlist(playlist)
+  elseif choice == 2 then
     if playing_playlist == playlist then stop_playlist(true) end
     playlist.items = {}
     playlist.selected_step, playlist.selection_pending = nil, nil
     save()
-  end
-  r.ImGui_Separator(ctx)
-  local regions_by_id = {}
-  for _, region in ipairs(list) do
-    regions_by_id[region.id] = region
-  end
-  local total_duration = 0
-  for _, id in ipairs(playlist.items) do
-    local region = regions_by_id[id]
-    if region then total_duration = total_duration + region_duration(region) end
-  end
-  r.ImGui_Text(ctx, 'Total duration: ' .. format_duration(total_duration))
-  if r.ImGui_Button(ctx, '<<<') then skip_previous(playlist) end
-  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Select previous region (press Play to start)') end
-  r.ImGui_SameLine(ctx)
-  local can_play = not playing or paused or playlist.selection_pending
-  r.ImGui_BeginDisabled(ctx, not can_play)
-  if r.ImGui_Button(ctx, 'Play') then play_or_resume(playlist) end
-  r.ImGui_EndDisabled(ctx)
-  r.ImGui_SameLine(ctx)
-  r.ImGui_BeginDisabled(ctx, not playing or paused)
-  if r.ImGui_Button(ctx, 'Pause') then pause_playlist() end
-  r.ImGui_EndDisabled(ctx)
-  r.ImGui_SameLine(ctx)
-  if r.ImGui_Button(ctx, '>>>') then skip_next(playlist) end
-  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Select next region (press Play to start)') end
-  r.ImGui_SameLine(ctx)
-  local changed
-  changed, play_consecutively = r.ImGui_Checkbox(ctx, '##play_consecutively', play_consecutively)
-  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Play consecutively') end
-  if changed and playing then single_region = not play_consecutively end
-  r.ImGui_Text(ctx, 'Playlist entries (duplicates allowed)')
-  local move_from, move_to
-  local duration_color = r.ImGui_GetStyleColor(ctx, r.ImGui_Col_TextDisabled())
-  local draw_list = r.ImGui_GetWindowDrawList(ctx)
-  for i, id in ipairs(playlist.items) do
-    r.ImGui_PushID(ctx, i)
-    local region = regions_by_id[id]
-    local label = region and (region.name ~= '' and region.name or ('Region ' .. id)) or ('Missing region ' .. id)
-    local is_playing = playing and playing_playlist == playlist and i == step
-    if is_playing then
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0xFFFF00FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0xFFFF00FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(), 0xFFFF00FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x000000FF)
-    end
-    local button_label = is_playing and '>>###play_region' or '>###play_region'
-    local clicked = r.ImGui_SmallButton(ctx, button_label)
-    if is_playing then r.ImGui_PopStyleColor(ctx, 4) end
-    if clicked then
-      play_region(i, region, playlist)
-      is_playing = playing and playing_playlist == playlist and i == step
-    end
-    if is_playing then
-      r.ImGui_SameLine(ctx)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0xFF0000FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonHovered(), 0xFF4444FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_ButtonActive(), 0xCC0000FF)
-      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFFFFFFFF)
-      if r.ImGui_SmallButton(ctx, 'S###stop_region') then
-        stop_playlist(true)
-        is_playing = false
-      end
-      r.ImGui_PopStyleColor(ctx, 4)
-      if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Stop') end
-    end
-    r.ImGui_SameLine(ctx)
-    local frame_padding_x = r.ImGui_GetStyleVar(ctx, r.ImGui_StyleVar_FramePadding())
-    local item_spacing_x = r.ImGui_GetStyleVar(ctx, r.ImGui_StyleVar_ItemSpacing())
-    local remove_width = r.ImGui_CalcTextSize(ctx, 'x') + frame_padding_x * 2
-    local width = math.max(1, r.ImGui_GetContentRegionAvail(ctx) - remove_width - item_spacing_x)
-    local duration = region and format_duration(region_duration(region)) or '--:--'
-    local time_label = '[' .. duration .. ']'
-    local time_width, time_height = r.ImGui_CalcTextSize(ctx, time_label)
-    local text = fit_label(i .. '. ' .. label, width - duration_gap - time_width - 8)
-    local row_x = r.ImGui_GetCursorScreenPos(ctx)
-    if is_playing then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFFFF00FF) end
-    if r.ImGui_Selectable(ctx, text .. '###entry', i == (playlist.selected_step or 1), 0, width, 0) then
-      playlist.selected_step, playlist.selection_pending = i, true
-    end
-    if is_playing then r.ImGui_PopStyleColor(ctx) end
-    -- Draw the duration inside the row without replacing the drag-and-drop item.
-    local _, top = r.ImGui_GetItemRectMin(ctx)
-    local _, bottom = r.ImGui_GetItemRectMax(ctx)
-    local text_width = r.ImGui_CalcTextSize(ctx, text, nil, nil, true)
-    local time_x = row_x + text_width + (text ~= '' and duration_gap or 0)
-    local time_y = math.floor((top + bottom - time_height) / 2)
-    r.ImGui_DrawList_AddText(draw_list, time_x, time_y, duration_color, time_label)
-    if r.ImGui_BeginDragDropSource(ctx) then
-      r.ImGui_SetDragDropPayload(ctx, 'PLAYLIST_ENTRY', tostring(i))
-      r.ImGui_Text(ctx, label)
-      r.ImGui_EndDragDropSource(ctx)
-    end
-    if r.ImGui_BeginDragDropTarget(ctx) then
-      local accepted, source = r.ImGui_AcceptDragDropPayload(ctx, 'PLAYLIST_ENTRY')
-      if accepted then
-        local from = tonumber(source)
-        if from and from >= 1 and from <= #playlist.items and from ~= i then
-          move_from, move_to = from, i
-        end
-      end
-      r.ImGui_EndDragDropTarget(ctx)
-    end
-    r.ImGui_SameLine(ctx)
-    if r.ImGui_SmallButton(ctx, 'x') then
-      table.remove(playlist.items, i)
-      if playlist.selected_step then
-        local index = playlist.selected_step
-        if i < index then index = index - 1 end
-        playlist.selected_step = math.max(1, math.min(index, #playlist.items))
-      end
-      stop_playlist(false); save()
-    end
-    if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Remove from playlist') end
-    r.ImGui_PopID(ctx)
-  end
-  if move_from then move_item(playlist.items, move_from, move_to) end
-end
-
-local function handle_keyboard()
-  if name_input_active then return end
-  local focused = r.ImGui_IsWindowFocused(ctx, r.ImGui_FocusedFlags_RootAndChildWindows())
-  if not focused then
-    keyboard_owns_focus = false
-    keyboard_ctrl_was_down, keyboard_enter_was_down = false, false
-    keyboard_up_was_down, keyboard_down_was_down = false, false
-    keyboard_keypad_enter_was_down = false
-    return
-  end
-  if not keyboard_owns_focus then
-    keyboard_owns_focus = true
-    keyboard_ctrl_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_LeftCtrl())
-      or r.ImGui_IsKeyDown(ctx, r.ImGui_Key_RightCtrl())
-    keyboard_enter_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_Enter())
-    keyboard_up_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_UpArrow())
-    keyboard_down_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_DownArrow())
-    keyboard_keypad_enter_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_KeypadEnter())
-    return
-  end
-  local playlist = playlists[selected]
-  if not playlist then return end
-
-  local down = function(key)
-    return r.ImGui_IsKeyDown(ctx, key)
-  end
-  local pressed = function(key, was_down)
-    local is_down = down(key)
-    return is_down and not was_down, is_down
-  end
-  local up, down_arrow
-  up, keyboard_up_was_down = pressed(r.ImGui_Key_UpArrow(), keyboard_up_was_down)
-  down_arrow, keyboard_down_was_down = pressed(r.ImGui_Key_DownArrow(), keyboard_down_was_down)
-  if up then skip_previous(playlist) end
-  if down_arrow then skip_next(playlist) end
-
-  local ctrl = down(r.ImGui_Key_LeftCtrl()) or down(r.ImGui_Key_RightCtrl())
-  if ctrl and not keyboard_ctrl_was_down and playing and not paused then
-    pause_playlist()
-  elseif not ctrl and keyboard_ctrl_was_down and playing and paused then
-    resume_playlist()
-  end
-  keyboard_ctrl_was_down = ctrl
-
-  local enter, keypad_enter
-  enter, keyboard_enter_was_down = pressed(r.ImGui_Key_Enter(), keyboard_enter_was_down)
-  keypad_enter, keyboard_keypad_enter_was_down = pressed(
-    r.ImGui_Key_KeypadEnter(), keyboard_keypad_enter_was_down)
-  if enter or keypad_enter then
-    if playing then stop_playlist(true) else play_or_resume(playlist) end
+  elseif choice == 3 then
+    local directory, separator = storage_path()
+    if not directory then return end
+    local removed, err = os.remove(playlist_file(directory, separator, playlist.filename))
+    if not removed then storage_error = 'Cannot delete playlist file: ' .. tostring(err); return end
+    stop_playlist(false)
+    table.remove(playlists, selected)
+    selected = math.max(1, selected - 1)
+    storage_error = nil
   end
 end
 
-local function draw_regions(list)
-  local playlist = playlists[selected]
-  if not playlist then r.ImGui_Text(ctx, 'Select or create a playlist to add regions.') end
+local function choose_playlist()
+  local entries = {}
+  for index, playlist in ipairs(playlists) do
+    -- gfx.showmenu uses these characters as markup.
+    local label = playlist.name:gsub('[|<>#!\r\n]', ' ')
+    entries[index] = (index == selected and '!' or '') .. label
+  end
+  gfx.x, gfx.y = 18 * ui.scale, 108 * ui.scale
+  local choice = gfx.showmenu(table.concat(entries, '|'))
+  reset_input()
+  if choice > 0 and playlists[choice] then selected = choice; ui.follow_selection = true end
+end
 
-  r.ImGui_BeginDisabled(ctx, not playlist or #list == 0)
-  if r.ImGui_SmallButton(ctx, 'Add all regions') and playlist and #list > 0 then
-    for _, region in ipairs(list) do
-      playlist.items[#playlist.items + 1] = region.id
-    end
+local function scroll_area(id, x, y, w, h, count, row_height)
+  local rows = math.max(1, math.floor(h / row_height))
+  local max_scroll = math.max(0, count - rows)
+  local offset = clamp(ui.scroll[id] or 0, 0, max_scroll)
+  if inside(x, y, w, h) and ui.wheel ~= 0 then
+    local amount = math.max(1, math.floor(math.abs(ui.wheel) * 3 + 0.5))
+    offset = clamp(offset - (ui.wheel > 0 and amount or -amount), 0, max_scroll)
+  end
+  ui.scroll[id] = offset
+  widget('area_' .. id, x, y, w, h, nil, nil, 'area', id)
+  if max_scroll > 0 then
+    local track_x, track_h = x + w - 8, rows * row_height
+    local thumb_h = math.max(25, track_h * rows / count)
+    local travel = track_h - thumb_h
+    local thumb_y = y + travel * offset / max_scroll
+    rect(track_x, y, 4, track_h, colors.raised)
+    card(track_x, thumb_y, 4, thumb_h, colors.faint, 2)
+    widget('scroll_' .. id, track_x - 4, y, 12, track_h, nil, 'Drag to scroll', 'scroll',
+      { id = id, top = y, travel = travel, maximum = max_scroll, thumb_y = thumb_y, thumb_h = thumb_h })
+  end
+  return offset, rows
+end
+
+local function draw_midi_settings(x, y, w, h)
+  card(x, y, w, h, colors.panel)
+  text('MIDI CONTROL', x + 16, y + 10, w - 32, 25, colors.blue, 2)
+  if not get_recent_midi then
+    text('MIDI Learn requires REAPER 7.03 or newer.', x + 16, y + 45, w - 32, 30, colors.muted)
+    return
+  end
+  text('Enable control messages in Preferences > MIDI Devices.', x + 16, y + 38, w - 32, 25, colors.muted, 3)
+  local offset, rows = scroll_area('midi', x + 12, y + 74, w - 24, math.max(34, h - 86), #midi_actions, 40)
+  for index = offset + 1, math.min(#midi_actions, offset + rows) do
+    local action = midi_actions[index]
+    local row_y = y + 74 + (index - offset - 1) * 40
+    local learning = midi_learning == action.id
+    local map = midi_map[action.id]
+    local assignment = map and string.format('Ch %d / %s %d', (map.status & 0x0F) + 1,
+      (map.status & 0xF0) == 0x90 and 'Note' or 'CC', map.number) or 'Not assigned'
+    text(action.label, x + 16, row_y, 94, 32, colors.text)
+    text(learning and 'Waiting for MIDI...' or assignment, x + 116, row_y, w - 250, 32,
+      learning and colors.accent or colors.muted, 3)
+    button('learn_' .. action.id, learning and 'Cancel' or 'Learn', x + w - 126, row_y, 72, 30,
+      function()
+        midi_learning = not learning and action.id or nil
+        last_midi_event = get_recent_midi(0) or 0
+      end, { active = learning })
+    button('unlearn_' .. action.id, 'x', x + w - 48, row_y, 28, 30, function()
+      midi_map[action.id] = nil
+      if midi_learning == action.id then midi_learning = nil end
+      r.DeleteExtState(midi_section, action.id, true)
+    end, { danger = true, tip = 'Remove MIDI assignment' })
+  end
+end
+
+local function draw_regions(list, playlist, x, y, w, h)
+  card(x, y, w, h, colors.panel)
+  text('PROJECT REGIONS', x + 14, y + 10, w - 80, 26, colors.muted, 2)
+  text(tostring(#list), x + w - 60, y + 10, 40, 26, colors.faint, 3, 'right')
+  button('add_all', '+ Add all regions', x + 12, y + 45, w - 24, 30, function()
+    for _, region in ipairs(list) do playlist.items[#playlist.items + 1] = region.id end
     save()
+  end, { disabled = not playlist or #list == 0, tip = 'Append all regions; duplicates are allowed' })
+  local offset, rows = scroll_area('regions', x + 10, y + 88, w - 20, math.max(40, h - 100), #list, 42)
+  if #list == 0 then
+    text('No regions in this project', x + 16, y + 95, w - 32, 40, colors.faint, 3, 'center')
   end
-  r.ImGui_EndDisabled(ctx)
-  r.ImGui_Separator(ctx)
-  for _, region in ipairs(list) do
-    r.ImGui_PushID(ctx, region.id)
-    r.ImGui_BeginDisabled(ctx, not playlist)
-    if r.ImGui_SmallButton(ctx, '+') and playlist then
+  for index = offset + 1, math.min(#list, offset + rows) do
+    local region = list[index]
+    local row_y = y + 88 + (index - offset - 1) * 42
+    local label = region.name ~= '' and region.name or 'Untitled'
+    local hovered = inside(x + 10, row_y, w - 26, 38)
+    if hovered then card(x + 8, row_y, w - 22, 38, colors.raised, 4) end
+    text(label, x + 16, row_y + 1, w - 66, 20, colors.text)
+    text(format_duration(region_duration(region)), x + 16, row_y + 19, w - 66, 16, colors.faint, 3)
+    button('add_region_' .. index, '+', x + w - 48, row_y + 4, 28, 28, function()
       playlist.items[#playlist.items + 1] = region.id
       save()
-    end
-    r.ImGui_EndDisabled(ctx)
-    r.ImGui_SameLine(ctx)
-    local time_label = '[' .. format_duration(region_duration(region)) .. ']'
-    local label = region.name ~= '' and region.name or 'Untitled'
-    local width = r.ImGui_GetContentRegionAvail(ctx) - duration_gap - r.ImGui_CalcTextSize(ctx, time_label)
-    local text = fit_label(label, width)
-    if text ~= '' then
-      r.ImGui_Text(ctx, text)
-      r.ImGui_SameLine(ctx, 0, duration_gap)
-    end
-    r.ImGui_TextDisabled(ctx, time_label)
-    r.ImGui_PopID(ctx)
+    end, { disabled = not playlist, tip = 'Add ' .. label .. ' to playlist' })
   end
 end
 
-local function draw_regions_window(list, main_x, main_y, main_height)
-  local width, gap = 270, 8
-  r.ImGui_SetNextWindowPos(ctx, main_x - width - gap, main_y)
-  r.ImGui_SetNextWindowSize(ctx, width, main_height)
-  local flags = r.ImGui_WindowFlags_NoDocking() | r.ImGui_WindowFlags_NoMove()
-    | r.ImGui_WindowFlags_NoResize() | r.ImGui_WindowFlags_NoCollapse()
-    | r.ImGui_WindowFlags_NoSavedSettings()
-  local visible, open = r.ImGui_Begin(ctx, 'Project regions', true, flags)
-  if visible then
-    draw_regions(list)
-    r.ImGui_End(ctx)
+local function draw_entries(list, playlist, x, y, w, h)
+  card(x, y, w, h, colors.panel)
+  text('PLAYLIST ENTRIES', x + 16, y + 10, w - 145, 28, colors.muted, 2)
+  text(playlist and #playlist.items .. ' entries' or '', x + w - 122, y + 10, 104, 28, colors.faint, 3, 'right')
+  if not playlist then
+    text('Create your first playlist', x + 20, y + h / 2 - 25, w - 40, 30, colors.text, 4, 'center')
+    text('Use + New, then add project regions.', x + 20, y + h / 2 + 8, w - 40, 24, colors.muted, 1, 'center')
+    return
   end
-  show_regions = open
+  local by_id = {}
+  for _, region in ipairs(list) do by_id[region.id] = region end
+  local list_x, list_y, list_w, list_h = x + 10, y + 48, w - 20, math.max(46, h - 60)
+  local row_h = 46
+  local rows = math.max(1, math.floor(list_h / row_h))
+  local scroll_id = 'playlist_' .. playlist.id
+  local selected_step = playlist.selected_step or 1
+  if ui.follow_selection or ui.last_playlist ~= playlist.id or ui.last_selection ~= selected_step then
+    local offset = ui.scroll[scroll_id] or 0
+    if selected_step <= offset then offset = selected_step - 1
+    elseif selected_step > offset + rows then offset = selected_step - rows end
+    ui.scroll[scroll_id] = math.max(0, offset)
+    ui.follow_selection = false
+  end
+  ui.last_playlist, ui.last_selection = playlist.id, selected_step
+  local offset
+  offset, rows = scroll_area(scroll_id, list_x, list_y, list_w, list_h, #playlist.items, row_h)
+  ui.entry_area = { x = list_x, y = list_y, w = list_w - 12, h = rows * row_h,
+    row_h = row_h, offset = offset, rows = rows, count = #playlist.items, id = scroll_id, playlist = playlist }
+  if #playlist.items == 0 then
+    text('Your playlist is empty', x + 20, y + h / 2 - 20, w - 40, 28, colors.text, 4, 'center')
+    text('Open Regions to add entries. Repeats are welcome.', x + 20, y + h / 2 + 12, w - 40, 24, colors.muted, 3, 'center')
+  end
+  for index = offset + 1, math.min(#playlist.items, offset + rows) do
+    local region = by_id[playlist.items[index]]
+    local label = region and (region.name ~= '' and region.name or 'Untitled')
+      or ('Missing region ' .. playlist.items[index])
+    local row_y, row_w = list_y + (index - offset - 1) * row_h, list_w - 14
+    local active = playing and playing_playlist == playlist and step == index
+    local chosen = selected_step == index
+    local hovered = inside(list_x, row_y, row_w, 42)
+    card(list_x, row_y, row_w, 42, active and colors.accent_dark
+      or chosen and colors.selected or hovered and colors.raised or colors.panel, 5)
+    if active or chosen then rect(list_x, row_y + 9, 3, 24, active and colors.accent or colors.blue) end
+    widget('entry_' .. playlist.id .. '_' .. index, list_x, row_y, row_w, 42, function()
+      playlist.selected_step, playlist.selection_pending = index, true
+    end, label .. ' / Drag to reorder', 'entry', { playlist = playlist, index = index, region = region })
+    text(string.format('%02d', index), list_x + 10, row_y, 25, 42, active and colors.accent or colors.faint, 3)
+    button('entry_play_' .. index, '', list_x + 39, row_y + 6, 30, 30,
+      function() play_region(index, region, playlist) end,
+      { icon = 'play', active = active, disabled = not region, tip = 'Play this region' })
+    local name_x = list_x + 80
+    if active then
+      button('entry_stop_' .. index, '', list_x + 74, row_y + 6, 30, 30,
+        function() stop_playlist(true) end, { icon = 'stop', danger = true, tip = 'Stop' })
+      name_x = list_x + 114
+    end
+    text(label, name_x, row_y, list_x + row_w - name_x - 100, 42,
+      active and colors.accent or not region and colors.red or colors.text)
+    text(region and format_duration(region_duration(region)) or '--:--',
+      list_x + row_w - 95, row_y, 52, 42, colors.muted, 3, 'right')
+    button('remove_entry_' .. index, 'x', list_x + row_w - 34, row_y + 8, 26, 26,
+      function() remove_entry(playlist, index) end, { danger = true, tip = 'Remove from playlist' })
+  end
+end
+
+local function draw_transport(list, playlist, x, y, w)
+  card(x, y, w, 108, colors.panel)
+  local total = 0
+  local by_id = {}
+  for _, region in ipairs(list) do by_id[region.id] = region end
+  if playlist then
+    for _, id in ipairs(playlist.items) do
+      if by_id[id] then total = total + region_duration(by_id[id]) end
+    end
+  end
+  local status = paused and 'PAUSED' or playing and 'PLAYING' or 'READY'
+  local current = playing and playing_playlist and by_id[playing_playlist.items[step]]
+  local title = current and (current.name ~= '' and current.name or 'Untitled') or 'Playback Playlist'
+  text(status, x + 16, y + 8, 72, 26, playing and colors.accent or colors.green, 2)
+  text(title, x + 92, y + 8, w - 245, 26, colors.text)
+  text('TOTAL  ' .. format_duration(total), x + w - 142, y + 8, 126, 26, colors.muted, 3, 'right')
+  local elapsed = playing and clamp(r.GetPlayPosition2() - target_start, 0, target_end - target_start) or 0
+  local duration = playing and target_end - target_start or 0
+  rect(x + 16, y + 39, w - 32, 3, colors.raised)
+  if duration > 0 then rect(x + 16, y + 39, (w - 32) * elapsed / duration, 3, colors.accent) end
+  button('previous', '', x + 16, y + 54, 36, 36, function() skip_previous(playlist) end,
+    { icon = 'previous', disabled = not playlist, tip = 'Select previous region / Up' })
+  button('play', paused and 'Resume' or 'Play', x + 60, y + 54, 92, 36,
+    function() play_or_resume(playlist) end, { icon = 'play', primary = true,
+      disabled = not playlist or #playlist.items == 0 or (playing and not paused and not playlist.selection_pending),
+      tip = 'Play selected region / Enter' })
+  button('pause', '', x + 160, y + 54, 36, 36, function() pause_playlist() end,
+    { icon = 'pause', active = paused, disabled = not playing or paused, tip = 'Pause / hold Ctrl' })
+  button('stop', '', x + 204, y + 54, 36, 36, function() stop_playlist(true) end,
+    { icon = 'stop', danger = true, tip = 'Stop / Enter' })
+  button('next', '', x + 248, y + 54, 36, 36, function() skip_next(playlist) end,
+    { icon = 'next', disabled = not playlist, tip = 'Select next region / Down' })
+  button('consecutive', play_consecutively and 'AUTO ON' or 'AUTO OFF', x + 300, y + 54, 102, 36, function()
+    play_consecutively = not play_consecutively
+    if playing then single_region = not play_consecutively end
+  end, { active = play_consecutively, tip = 'Play consecutively through the playlist' })
+  if w > 600 then
+    text(format_duration(elapsed) .. ' / ' .. format_duration(duration), x + w - 166, y + 54,
+      150, 36, colors.muted, 3, 'right')
+  end
+end
+
+local function draw(list)
+  ui.widgets, ui.tip, ui.entry_area = {}, nil, nil
+  local w, h = gfx.w / ui.scale, gfx.h / ui.scale
+  rect(0, 0, w, h, colors.background)
+  text('PLAYBACK', 18, 12, 140, 30, colors.text, 4)
+  text('PLAYLIST', 159, 13, 120, 30, colors.accent, 2)
+  text('v' .. version, 270, 13, 55, 30, colors.faint, 3)
+  button('regions', 'Regions', w - 206, 14, 88, 30, function()
+    show_regions = not show_regions
+    ui.show_midi = false
+  end, { active = show_regions, tip = 'Show or hide project regions' })
+  button('midi', 'MIDI', w - 108, 14, 90, 30, function()
+    ui.show_midi = not ui.show_midi
+  end, { active = ui.show_midi or midi_learning ~= nil,
+    tip = get_recent_midi and 'MIDI Learn settings / Green light: incoming MIDI messages'
+      or 'MIDI input monitoring requires REAPER 7.03 or newer.' })
+  local midi_active = midi_received_at and r.time_precise() - midi_received_at < 0.20
+  card(w - 96, 25, 8, 8, midi_active and colors.green or colors.border, 4)
+  local playlist = playlists[selected]
+  local saved = storage_path() ~= nil
+  button('choose_playlist', playlist and playlist.name .. '  /' or 'Select playlist', 18, 62, w - 252, 36,
+    choose_playlist, { disabled = #playlists == 0, tip = 'Choose playlist' })
+  button('new', '+ New', w - 224, 62, 80, 36, new_playlist, { disabled = not saved })
+  button('rename', 'Rename', w - 136, 62, 80, 36, function() rename_playlist(playlist) end,
+    { disabled = not playlist or not saved })
+  button('playlist_menu', '...', w - 48, 62, 30, 36, function() playlist_menu(playlist) end,
+    { disabled = not playlist or not saved, tip = 'Clear or delete playlist' })
+  local content_y, content_h = 112, math.max(160, h - 260)
+  if storage_error then
+    card(18, content_y, w - 36, 30, colors.red_dark, 4)
+    text(storage_error, 28, content_y, w - 56, 30, colors.red, 3)
+    widget('storage_error', 18, content_y, w - 36, 30, nil, storage_error)
+    content_y, content_h = content_y + 38, content_h - 38
+  end
+  if not saved then
+    card(18, content_y, w - 36, content_h, colors.panel)
+    text('Save the REAPER project first', 40, content_y + content_h / 2 - 28, w - 80, 32, colors.text, 4, 'center')
+    text('Playlists are stored in PlaybackList beside your project.', 40,
+      content_y + content_h / 2 + 10, w - 80, 26, colors.muted, 1, 'center')
+  elseif ui.show_midi then
+    draw_midi_settings(18, content_y, w - 36, content_h)
+  elseif show_regions and w < 790 then
+    draw_regions(list, playlist, 18, content_y, w - 36, content_h)
+  else
+    local main_x = 18
+    if show_regions then
+      draw_regions(list, playlist, 18, content_y, 252, content_h)
+      main_x = 282
+    end
+    draw_entries(list, playlist, main_x, content_y, w - main_x - 18, content_h)
+  end
+  draw_transport(list, playlist, 18, h - 134, w - 36)
+  text('Up / Down  Select     Enter  Play / Stop     Hold Ctrl  Pause', 20, h - 23,
+    w - 40, 20, colors.faint, 3)
+end
+
+local function handle_keyboard(keys, focused)
+  if not focused then
+    keyboard_owns_focus, keyboard_ctrl_was_down = false, false
+    ui.key_down = {}
+    return
+  end
+  local ctrl = gfx.mouse_cap & 4 ~= 0
+  if not keyboard_owns_focus then
+    keyboard_owns_focus, keyboard_ctrl_was_down = true, ctrl
+    for _, key in ipairs({ 13, 30064, 1685026670, 26162 }) do
+      ui.key_down[key] = gfx.getchar(key) > 0
+    end
+    return
+  end
+  for key in pairs(ui.key_down) do
+    if gfx.getchar(key) <= 0 then ui.key_down[key] = nil end
+  end
+  local playlist = playlists[selected]
+  for _, key in ipairs(keys) do
+    if playlist and not ui.key_down[key] then
+      if key == 30064 then skip_previous(playlist)
+      elseif key == 1685026670 then skip_next(playlist)
+      elseif key == 13 then
+        if playing then stop_playlist(true) else play_or_resume(playlist) end
+      elseif key == 26162 then rename_playlist(playlist) end -- F2
+      ui.key_down[key] = true
+    end
+  end
+  if ctrl and not keyboard_ctrl_was_down and playing and not paused then pause_playlist()
+  elseif not ctrl and keyboard_ctrl_was_down and playing and paused then resume_playlist() end
+  keyboard_ctrl_was_down = ctrl
+end
+
+local function hit_widget()
+  for index = #ui.widgets, 1, -1 do
+    local item = ui.widgets[index]
+    if inside(item.x, item.y, item.w, item.h) then return item end
+  end
+end
+
+local function handle_mouse(focused)
+  local cap = gfx.mouse_cap
+  local down, was_down = cap & 1 ~= 0, ui.previous_cap & 1 ~= 0
+  local item = hit_widget()
+  if not focused and not down then reset_input(); return end
+  if down and not was_down then
+    ui.active = item
+    ui.press_x, ui.press_y = ui.mouse_x, ui.mouse_y
+    if item and item.kind == 'scroll' then
+      local data = item.data
+      ui.bar_drag = data
+      ui.bar_grab = ui.mouse_y >= data.thumb_y and ui.mouse_y <= data.thumb_y + data.thumb_h
+        and ui.mouse_y - data.thumb_y or data.thumb_h / 2
+    end
+  end
+  if down and ui.bar_drag then
+    local data = ui.bar_drag
+    ui.scroll[data.id] = math.floor(clamp((ui.mouse_y - data.top - ui.bar_grab)
+      / math.max(1, data.travel), 0, 1) * data.maximum + 0.5)
+  elseif down and ui.active and ui.active.kind == 'entry' then
+    if not ui.drag and math.abs(ui.mouse_x - ui.press_x) + math.abs(ui.mouse_y - ui.press_y) > 6 then
+      ui.drag = ui.active.data
+      ui.drag_tick = r.time_precise()
+    end
+    local area = ui.entry_area
+    if ui.drag and area and ui.drag.playlist == area.playlist then
+      local now = r.time_precise()
+      if now - ui.drag_tick > 0.10 and ui.mouse_x >= area.x and ui.mouse_x < area.x + area.w then
+        local direction = ui.mouse_y < area.y + 18 and -1 or ui.mouse_y > area.y + area.h - 18 and 1 or 0
+        ui.scroll[area.id] = clamp((ui.scroll[area.id] or 0) + direction, 0, math.max(0, area.count - area.rows))
+        ui.drag_tick = now
+      end
+      if inside(area.x, area.y, area.w, area.h) then
+        local target = clamp(area.offset + math.floor((ui.mouse_y - area.y) / area.row_h) + 1, 1, area.count)
+        rect(area.x + 4, area.y + (target - area.offset - 1) * area.row_h,
+          area.w - 8, 2, colors.accent)
+      end
+    end
+  end
+  if not down and was_down then
+    local active, drag, area = ui.active, ui.drag, ui.entry_area
+    ui.active, ui.drag, ui.bar_drag = nil, nil, nil
+    if drag and area and drag.playlist == area.playlist and inside(area.x, area.y, area.w, area.h) then
+      local target = clamp(area.offset + math.floor((ui.mouse_y - area.y) / area.row_h) + 1, 1, area.count)
+      move_item(drag.playlist.items, drag.index, target)
+    elseif not drag and active and item and active.id == item.id and item.callback then
+      item.callback()
+    end
+  end
+  if cap & 2 ~= 0 and ui.previous_cap & 2 == 0 and item and item.kind == 'entry' then
+    local entry = item.data
+    entry.playlist.selected_step, entry.playlist.selection_pending = entry.index, true
+    gfx.x, gfx.y = ui.mouse_x * ui.scale, ui.mouse_y * ui.scale
+    local choice = gfx.showmenu('Play region|Move up|Move down||Remove from playlist')
+    reset_input()
+    if choice == 1 then play_region(entry.index, entry.region, entry.playlist)
+    elseif choice == 2 and entry.index > 1 then move_item(entry.playlist.items, entry.index, entry.index - 1)
+    elseif choice == 3 and entry.index < #entry.playlist.items then move_item(entry.playlist.items, entry.index, entry.index + 1)
+    elseif choice == 4 then remove_entry(entry.playlist, entry.index) end
+  end
+  ui.previous_cap = cap
+end
+
+local function draw_tooltip()
+  if ui.tip ~= ui.last_tip then ui.last_tip, ui.tip_since = ui.tip, r.time_precise() end
+  if not ui.tip or ui.left_down or r.time_precise() - (ui.tip_since or 0) < 0.65 then return end
+  local w, h = gfx.w / ui.scale, gfx.h / ui.scale
+  font(3)
+  local value = fit_label(ui.tip, w - 40)
+  local width = gfx.measurestr(value) / ui.scale + 20
+  local x = clamp(ui.mouse_x + 12, 6, w - width - 6)
+  local y = clamp(ui.mouse_y + 22, 6, h - 34)
+  card(x, y, width, 26, colors.border, 4)
+  text(value, x + 10, y, width - 20, 26, colors.text, 3)
+end
+
+local function initialize_window()
+  local saved = r.GetExtState(ui_section, 'window')
+  local dock, x, y, w, h = saved:match('^(%-?%d+),(%-?%d+),(%-?%d+),(%d+),(%d+)$')
+  dock, x, y = tonumber(dock) or 0, tonumber(x), tonumber(y)
+  w, h = clamp(tonumber(w) or 940, 560, 2400), clamp(tonumber(h) or 660, 400, 1800)
+  show_regions = r.GetExtState(ui_section, 'regions') ~= '0'
+  gfx.ext_retina = 1
+  if x and y then gfx.init('Playback Playlist ' .. version, w, h, dock, x, y)
+  else gfx.init('Playback Playlist ' .. version, w, h, dock) end
+  r.atexit(function()
+    local state, wx, wy, ww, wh = gfx.dock(-1, 0, 0, 0, 0)
+    r.SetExtState(ui_section, 'window', string.format('%d,%d,%d,%d,%d', state, wx, wy, ww, wh), true)
+    r.SetExtState(ui_section, 'regions', show_regions and '1' or '0', true)
+    stop_playlist(false)
+    gfx.quit()
+  end)
+end
+
+local function prepare_frame()
+  ui.scale = math.min(math.max(1, gfx.ext_retina or 1), math.max(0.5, gfx.w / 560), math.max(0.5, gfx.h / 440))
+  if ui.font_scale ~= ui.scale then
+    ui.font_scale = ui.scale
+    local face = r.GetOS():match('Win') and 'Segoe UI' or 'Arial'
+    gfx.setfont(1, face, math.floor(15 * ui.scale + 0.5))
+    gfx.setfont(2, face, math.floor(12 * ui.scale + 0.5), 98)
+    gfx.setfont(3, face, math.floor(12 * ui.scale + 0.5))
+    gfx.setfont(4, face, math.floor(23 * ui.scale + 0.5), 98)
+  end
+  ui.mouse_x, ui.mouse_y = gfx.mouse_x / ui.scale, gfx.mouse_y / ui.scale
+  ui.left_down = gfx.mouse_cap & 1 ~= 0
+  ui.wheel = gfx.mouse_wheel / 120
+  gfx.mouse_wheel = 0
 end
 
 local function loop()
   local current_project, current_file = r.EnumProjects(-1, '')
   if current_project ~= project or current_file ~= project_file then
     stop_playlist(false)
-    name_drafts = {}
-    editing_name_id = nil
-    select_new_tab_id = nil
+    ui.scroll = {}
+    ui.last_playlist, ui.last_selection = nil, nil
+    reset_input()
     project = current_project
     project_file = current_file
     selected = 1
@@ -918,20 +1206,23 @@ local function loop()
     end
   end
   poll_midi()
-  r.ImGui_SetNextWindowSize(ctx, 270, 480, r.ImGui_Cond_FirstUseEver())
-  local visible, open = r.ImGui_Begin(ctx, 'Playback Playlist ' .. version .. '', true)
-  if visible then
-    name_input_active = false
-    local list = regions()
-    draw(list)
-    handle_keyboard()
-    local main_x, main_y = r.ImGui_GetWindowPos(ctx)
-    local _, main_height = r.ImGui_GetWindowSize(ctx)
-    r.ImGui_End(ctx)
-    if open and show_regions then draw_regions_window(list, main_x, main_y, main_height) end
+  local keys = {}
+  for _ = 1, 64 do
+    local key = gfx.getchar()
+    if key < 0 then stop_playlist(false); return end
+    if key == 0 then break end
+    keys[#keys + 1] = key
   end
-  if open then r.defer(loop) else stop_playlist(false) end
+  prepare_frame()
+  local focused = gfx.getchar(65536) & 2 ~= 0
+  handle_keyboard(keys, focused)
+  draw(regions())
+  handle_mouse(focused)
+  draw_tooltip()
+  gfx.update()
+  r.defer(loop)
 end
 
 load()
+initialize_window()
 r.defer(loop)
