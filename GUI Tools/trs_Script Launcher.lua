@@ -1,6 +1,6 @@
 -- @description Script Launcher - File manager for launching REAPER scripts
 -- @author Taras Umanskiy
--- @version 2.9.14
+-- @version 2.9.17
 -- @provides [main] .
 -- @link http://vk.com/tarasmetal
 -- @donation https://vk.com/Tarasmetal
@@ -41,6 +41,9 @@
 --   + v2.9.12: Исправлена обрезка цветных иконок: отсечение перенесено в draw list
 --   + v2.9.13: Увеличена вертикальная область отрисовки цветных иконок
 --   + v2.9.14: Иконки немного подняты для выравнивания по вертикали
+--   + v2.9.15: Нижняя панель постоянно отображается при выборе файла
+--   + v2.9.16: Высота нижней панели подстраивается под содержимое
+--   + v2.9.17: Описание, автор и версия отображаются в одной строке
 
 if not reaper.ImGui_GetBuiltinPath then
     reaper.ShowMessageBox("Install ReaImGui 0.10 or newer via ReaPack.", "Script Launcher", 0)
@@ -66,7 +69,7 @@ EmojImGui.Asset.SetPath(emoji_path .. '/assets/build')
 local ImGui = setmetatable({}, {__index = NativeImGui})
 
 local ctx = ImGui.CreateContext('Script Launcher')
-local VERSION = "2.9.14"
+local VERSION = "2.9.17"
 local SCRIPT_NAME = "Script Launcher"
 
 local SCRIPT_EXTENSIONS = {
@@ -1583,19 +1586,28 @@ local function DrawFileList(list_height)
     end
 end
 
+local info_panel_height = 80
+
 local function DrawInfoPanel()
+    if ImGui.BeginChild(ctx, "InfoPanel", 0, 0, ImGui.ChildFlags_Borders) then
     if state.selected_file and state.script_info then
         ImGui.Separator(ctx)
         local filename = GetFileName(state.selected_file)
         ImGui.Text(ctx, GetIconForFile(filename) .. " " .. filename)
+        local details = {}
         if state.script_info.description ~= "" then
-            ImGui.TextWrapped(ctx, "Description: " .. state.script_info.description)
+            details[#details + 1] = "Description: " .. state.script_info.description
         end
         if state.script_info.author ~= "" then
-            ImGui.Text(ctx, "Author: " .. state.script_info.author)
+            details[#details + 1] = "Author: " .. state.script_info.author
         end
         if state.script_info.version ~= "" then
-            ImGui.Text(ctx, "Version: " .. state.script_info.version)
+            details[#details + 1] = "Version: " .. state.script_info.version
+        end
+        if #details > 0 then
+            local details_text = table.concat(details, "  |  ")
+            ImGui.Text(ctx, details_text)
+            if ImGui.IsItemHovered(ctx) then ImGui.SetTooltip(ctx, details_text) end
         end
         ImGui.Text(ctx, "Size: " .. FormatFileSize(state.script_info.size))
 
@@ -1622,6 +1634,13 @@ local function DrawInfoPanel()
         if ImGui.Button(ctx, (is_fav and "Remove " or "Add ") .. ICONS.favorite) then
             ToggleFavorite(state.selected_file)
         end
+    else
+        ImGui.TextDisabled(ctx, "Select a script to view its details.")
+    end
+    local _, content_bottom = ImGui.GetCursorPos(ctx)
+    local _, padding_y = ImGui.GetStyleVar(ctx, ImGui.StyleVar_WindowPadding)
+    info_panel_height = content_bottom + padding_y
+    ImGui.EndChild(ctx)
     end
 end
 
@@ -1858,7 +1877,7 @@ local function MainLoop()
         -- Calculate remaining height for tree and list
         local _, cur_y = ImGui.GetCursorPos(ctx)
         local win_h = ImGui.GetWindowHeight(ctx)
-        local info_panel_h = (state.selected_file and state.script_info) and 150 or 0
+        local info_panel_h = math.min(info_panel_height, math.max(40, (win_h - cur_y) * 0.5))
         local list_h = win_h - cur_y - info_panel_h - 20
         if list_h < 100 then list_h = 100 end
 
