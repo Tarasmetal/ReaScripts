@@ -1,11 +1,14 @@
 -- @description Playback Playlist: project region playlists (ReaImGui)
 -- @author Taras Umanskiy
--- @version 1.27
+-- @version 1.30
 -- @provides [main] .
 -- @link http://vk.com/tarasmetal
 -- @donation https://vk.com/Tarasmetal
 -- @about Requires ReaImGui. Playlists are stored in PlaybackList beside the project file.
 -- @changelog
+--   v.1.30 + Управление с клавиатуры: вверх/вниз — выбор региона, Enter — Play/Stop, Ctrl — пауза/возобновление.
+--   v.1.29 + Следующий и предыдущий регион только выделяются; Play запускает выбранный регион вручную.
+--   v.1.28 + MIDI Learn для Play, Stop, Pause, следующего и предыдущего региона; сохранение назначений Note/CC.
 --   v.1.27 + Переход запускается за 1/8 длительности региона, чтобы smooth seek успевал до конца.
 --   v.1.26 + Переход подготавливается за одну восьмую ноту до конца региона.
 --   v.1.25 + Чекбокс непрерывного воспроизведения перенесён вправо от кнопки >>>.
@@ -31,7 +34,7 @@
 --   v.1.5 + Кнопка Project regions открывает и закрывает боковое окно регионов слева от плейлиста.
 
 
-local version = 1.27
+local version = 1.30
 
 local r = reaper
 if not r.ImGui_CreateContext then
@@ -59,6 +62,35 @@ local next_playlist_id = 1
 local name_drafts = {}
 local editing_name_id
 local select_new_tab_id
+local name_input_active = false
+local keyboard_ctrl_was_down = false
+local keyboard_enter_was_down = false
+local keyboard_up_was_down = false
+local keyboard_down_was_down = false
+local keyboard_keypad_enter_was_down = false
+local keyboard_owns_focus = false
+
+local get_recent_midi = r.GetRecentInputEvent or r.MIDI_GetRecentInputEvent
+local midi_section = 'trs_Playback_Playlist_MIDI'
+local midi_actions = {
+  { id = 'play', label = 'Play' },
+  { id = 'stop', label = 'Stop' },
+  { id = 'pause', label = 'Pause' },
+  { id = 'next', label = 'Next track' },
+  { id = 'previous', label = 'Previous track' },
+}
+local midi_map, midi_cc_high = {}, {}
+local midi_learning
+local last_midi_event = get_recent_midi and get_recent_midi(0) or 0
+for _, action in ipairs(midi_actions) do
+  local status, number = r.GetExtState(midi_section, action.id):match('^(%d+),(%d+)$')
+  status, number = tonumber(status), tonumber(number)
+  if status and number and number <= 127
+      and ((status & 0xF0) == 0x90 or (status & 0xF0) == 0xB0)
+      and status <= 255 then
+    midi_map[action.id] = { status = status, number = number }
+  end
+end
 
 local function storage_path()
   local _, filename = r.EnumProjects(-1, '')
@@ -105,12 +137,13 @@ local function region_duration(region)
 end
 
 local function format_duration(seconds)
-  local milliseconds = math.floor(seconds * 1000 + 0.5)
-  local hours = milliseconds // 3600000
-  local minutes = milliseconds // 60000 % 60
-  local time = string.format('%02d:%02d.%03d', minutes, milliseconds // 1000 % 60, milliseconds % 1000)
-  if hours > 0 then return string.format('%02d:', hours) .. time end
-  return time
+  local total_minutes = math.floor(seconds / 60)
+  local display_seconds = math.floor(seconds % 60 + 0.5)
+  if display_seconds == 60 then
+    total_minutes = total_minutes + 1
+    display_seconds = 0
+  end
+  return string.format('%02d:%02d', total_minutes, display_seconds)
 end
 
 local function safe_name(name)
@@ -274,6 +307,7 @@ local function seek_to_region_start()
 end
 
 local function start_region(index, region, playlist, play_single)
+  if not playlist.selection_pending then playlist.selected_step = index end
   step = index
   target_start, target_end = region.start_pos, region.end_pos
   last_position = nil
@@ -334,41 +368,138 @@ end
 
 local function play_region(index, region, playlist)
   if not region or region.end_pos <= region.start_pos then return end
+  playlist.selection_pending = nil
   start_region(index, region, playlist, not play_consecutively)
 end
 
 local function play_or_resume(playlist)
+  if playlist and playlist.selection_pending then
+    local index, region = find_playable_step(playlist.selected_step or 1, playlist)
+    if region then play_region(index, region, playlist) end
+    return
+  end
   if playing and paused then
     resume_playlist()
     return
   end
   if playing then return end
-  play_step(1, playlist)
+  play_step(playlist and playlist.selected_step or 1, playlist)
   if playing then single_region = not play_consecutively end
 end
 
 local function skip_previous(playlist)
-  local current = playing and playing_playlist == playlist and step or 1
+  local current = playlist.selected_step or (playing and playing_playlist == playlist and step) or 1
   local index, region = find_playable_step_back(current - 1, playlist)
   if region then
-    start_region(index, region, playlist, not play_consecutively)
+    playlist.selected_step, playlist.selection_pending = index, true
   end
 end
 
 local function skip_next(playlist)
-  local current = playing and playing_playlist == playlist and step or 0
+  local current = playlist.selected_step or (playing and playing_playlist == playlist and step) or 1
   local index, region = find_playable_step(current + 1, playlist)
   if region then
-    start_region(index, region, playlist, not play_consecutively)
-  elseif playing then
-    stop_playlist(true)
+    playlist.selected_step, playlist.selection_pending = index, true
   end
+end
+
+local function run_midi_action(action)
+  if action == 'stop' then stop_playlist(true); return end
+  if action == 'pause' then pause_playlist(); return end
+  local playlist = playing_playlist or playlists[selected]
+  if not playlist then return end
+  if action == 'play' then play_or_resume(playlist)
+  elseif action == 'next' then skip_next(playlist)
+  elseif action == 'previous' then skip_previous(playlist) end
+end
+
+local function poll_midi()
+  if not get_recent_midi then return end
+  local newest = get_recent_midi(0)
+  if not newest or newest == last_midi_event then return end
+  if newest == 0 then last_midi_event = 0; midi_cc_high = {}; return end
+  local events = {}
+  -- The API exposes newest events first. Find the previous event by its ID,
+  -- rather than subtracting IDs, so counter wrap/reset also works.
+  for i = 0, 255 do
+    local count, a, b, c = get_recent_midi(i)
+    if not count or count == 0 or count == last_midi_event then break end
+    local message = type(c) == 'string' and c
+      or type(a) == 'string' and a or type(b) == 'string' and b
+    if message and #message >= 3 then events[#events + 1] = message end
+  end
+  last_midi_event = newest
+  for i = #events, 1, -1 do
+    local status, number, value = events[i]:byte(1, 3)
+    local kind = status & 0xF0
+    local is_note = kind == 0x90 and value > 0
+    local is_cc = kind == 0xB0
+    if is_note or is_cc then
+      local key = status * 128 + number
+      local trigger = is_note or (value >= 64 and not midi_cc_high[key])
+      if is_cc then midi_cc_high[key] = value >= 64 end
+      if midi_learning then
+        -- Do not learn a button release, or execute the learned command.
+        if is_note or value >= 64 then
+          local action = midi_learning
+          midi_map[action] = { status = status, number = number }
+          r.SetExtState(midi_section, action, status .. ',' .. number, true)
+          midi_learning = nil
+        end
+      elseif trigger then
+        for _, action in ipairs(midi_actions) do
+          local map = midi_map[action.id]
+          if map and map.status == status and map.number == number then
+            run_midi_action(action.id)
+          end
+        end
+      end
+    end
+  end
+end
+
+local function draw_midi_settings()
+  if not r.ImGui_CollapsingHeader(ctx, 'MIDI') then return end
+  if not get_recent_midi then
+    r.ImGui_TextWrapped(ctx, 'MIDI Learn requires REAPER 7.03 or newer.')
+    return
+  end
+  r.ImGui_TextWrapped(ctx, 'Click Learn, then press a MIDI note or CC button. Enable input for control messages in REAPER MIDI Devices.')
+  for _, action in ipairs(midi_actions) do
+    r.ImGui_PushID(ctx, action.id)
+    local learning = midi_learning == action.id
+    if learning then
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Button(), 0xFFFF00FF)
+      r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0x000000FF)
+    end
+    if r.ImGui_Button(ctx, learning and 'Cancel' or 'Learn') then
+      midi_learning = not learning and action.id or nil
+      -- Ignore events received before Learn was clicked.
+      last_midi_event = get_recent_midi(0) or 0
+    end
+    if learning then r.ImGui_PopStyleColor(ctx, 2) end
+    r.ImGui_SameLine(ctx)
+    if r.ImGui_SmallButton(ctx, 'x') then
+      midi_map[action.id] = nil
+      if midi_learning == action.id then midi_learning = nil end
+      r.DeleteExtState(midi_section, action.id, true)
+    end
+    if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Remove MIDI assignment') end
+    r.ImGui_SameLine(ctx)
+    local map = midi_map[action.id]
+    local assignment = map and string.format('Ch %d %s %d', (map.status & 0x0F) + 1,
+      (map.status & 0xF0) == 0x90 and 'Note' or 'CC', map.number) or 'Not assigned'
+    r.ImGui_Text(ctx, action.label .. ': ' .. (learning and 'Waiting for MIDI...' or assignment))
+    r.ImGui_PopID(ctx)
+  end
+  r.ImGui_Separator(ctx)
 end
 
 local function input_name(label, playlist)
   r.ImGui_SetNextItemWidth(ctx, r.ImGui_GetContentRegionAvail(ctx) * 2 / 3)
   local draft = name_drafts[playlist.id] or playlist.name
   local changed, value = r.ImGui_InputText(ctx, label, draft)
+  name_input_active = r.ImGui_IsItemActive(ctx)
   if changed then name_drafts[playlist.id] = value end
   if not r.ImGui_IsItemDeactivatedAfterEdit(ctx) then return end
   value = name_drafts[playlist.id] or playlist.name
@@ -401,6 +532,15 @@ local function move_item(items, from, to)
   if from == to then return end
   local item = table.remove(items, from)
   table.insert(items, to, item)
+  for _, playlist in ipairs(playlists) do
+    if playlist.items == items and playlist.selected_step then
+      local index = playlist.selected_step
+      if index == from then index = to
+      elseif from < index and to >= index then index = index - 1
+      elseif from > index and to <= index then index = index + 1 end
+      playlist.selected_step = index
+    end
+  end
   stop_playlist(false)
   save()
 end
@@ -418,6 +558,7 @@ local function fit_label(text, width)
 end
 
 local function draw(list)
+  draw_midi_settings()
   if not storage_path() then
     r.ImGui_Text(ctx, 'Save the REAPER project to enable playlists.')
     return
@@ -477,6 +618,7 @@ local function draw(list)
   if r.ImGui_Button(ctx, 'Clear') then
     if playing_playlist == playlist then stop_playlist(true) end
     playlist.items = {}
+    playlist.selected_step, playlist.selection_pending = nil, nil
     save()
   end
   r.ImGui_Separator(ctx)
@@ -491,9 +633,9 @@ local function draw(list)
   end
   r.ImGui_Text(ctx, 'Total duration: ' .. format_duration(total_duration))
   if r.ImGui_Button(ctx, '<<<') then skip_previous(playlist) end
-  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Previous region') end
+  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Select previous region (press Play to start)') end
   r.ImGui_SameLine(ctx)
-  local can_play = not playing or paused
+  local can_play = not playing or paused or playlist.selection_pending
   r.ImGui_BeginDisabled(ctx, not can_play)
   if r.ImGui_Button(ctx, 'Play') then play_or_resume(playlist) end
   r.ImGui_EndDisabled(ctx)
@@ -503,7 +645,7 @@ local function draw(list)
   r.ImGui_EndDisabled(ctx)
   r.ImGui_SameLine(ctx)
   if r.ImGui_Button(ctx, '>>>') then skip_next(playlist) end
-  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Next region') end
+  if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Select next region (press Play to start)') end
   r.ImGui_SameLine(ctx)
   local changed
   changed, play_consecutively = r.ImGui_Checkbox(ctx, '##play_consecutively', play_consecutively)
@@ -545,14 +687,19 @@ local function draw(list)
       if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Stop') end
     end
     r.ImGui_SameLine(ctx)
-    local width = math.max(40, r.ImGui_GetContentRegionAvail(ctx) - r.ImGui_CalcTextSize(ctx, 'x') - 24)
-    local duration = region and format_duration(region_duration(region)) or '--:--.---'
+    local frame_padding_x = r.ImGui_GetStyleVar(ctx, r.ImGui_StyleVar_FramePadding())
+    local item_spacing_x = r.ImGui_GetStyleVar(ctx, r.ImGui_StyleVar_ItemSpacing())
+    local remove_width = r.ImGui_CalcTextSize(ctx, 'x') + frame_padding_x * 2
+    local width = math.max(1, r.ImGui_GetContentRegionAvail(ctx) - remove_width - item_spacing_x)
+    local duration = region and format_duration(region_duration(region)) or '--:--'
     local time_label = '[' .. duration .. ']'
     local time_width, time_height = r.ImGui_CalcTextSize(ctx, time_label)
     local text = fit_label(i .. '. ' .. label, width - duration_gap - time_width - 8)
     local row_x = r.ImGui_GetCursorScreenPos(ctx)
     if is_playing then r.ImGui_PushStyleColor(ctx, r.ImGui_Col_Text(), 0xFFFF00FF) end
-    r.ImGui_Selectable(ctx, text .. '###entry', false, 0, width, 0)
+    if r.ImGui_Selectable(ctx, text .. '###entry', i == (playlist.selected_step or 1), 0, width, 0) then
+      playlist.selected_step, playlist.selection_pending = i, true
+    end
     if is_playing then r.ImGui_PopStyleColor(ctx) end
     -- Draw the duration inside the row without replacing the drag-and-drop item.
     local _, top = r.ImGui_GetItemRectMin(ctx)
@@ -579,12 +726,70 @@ local function draw(list)
     r.ImGui_SameLine(ctx)
     if r.ImGui_SmallButton(ctx, 'x') then
       table.remove(playlist.items, i)
+      if playlist.selected_step then
+        local index = playlist.selected_step
+        if i < index then index = index - 1 end
+        playlist.selected_step = math.max(1, math.min(index, #playlist.items))
+      end
       stop_playlist(false); save()
     end
     if r.ImGui_IsItemHovered(ctx) then r.ImGui_SetTooltip(ctx, 'Remove from playlist') end
     r.ImGui_PopID(ctx)
   end
   if move_from then move_item(playlist.items, move_from, move_to) end
+end
+
+local function handle_keyboard()
+  if name_input_active then return end
+  local focused = r.ImGui_IsWindowFocused(ctx, r.ImGui_FocusedFlags_RootAndChildWindows())
+  if not focused then
+    keyboard_owns_focus = false
+    keyboard_ctrl_was_down, keyboard_enter_was_down = false, false
+    keyboard_up_was_down, keyboard_down_was_down = false, false
+    keyboard_keypad_enter_was_down = false
+    return
+  end
+  if not keyboard_owns_focus then
+    keyboard_owns_focus = true
+    keyboard_ctrl_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_LeftCtrl())
+      or r.ImGui_IsKeyDown(ctx, r.ImGui_Key_RightCtrl())
+    keyboard_enter_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_Enter())
+    keyboard_up_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_UpArrow())
+    keyboard_down_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_DownArrow())
+    keyboard_keypad_enter_was_down = r.ImGui_IsKeyDown(ctx, r.ImGui_Key_KeypadEnter())
+    return
+  end
+  local playlist = playlists[selected]
+  if not playlist then return end
+
+  local down = function(key)
+    return r.ImGui_IsKeyDown(ctx, key)
+  end
+  local pressed = function(key, was_down)
+    local is_down = down(key)
+    return is_down and not was_down, is_down
+  end
+  local up, down_arrow
+  up, keyboard_up_was_down = pressed(r.ImGui_Key_UpArrow(), keyboard_up_was_down)
+  down_arrow, keyboard_down_was_down = pressed(r.ImGui_Key_DownArrow(), keyboard_down_was_down)
+  if up then skip_previous(playlist) end
+  if down_arrow then skip_next(playlist) end
+
+  local ctrl = down(r.ImGui_Key_LeftCtrl()) or down(r.ImGui_Key_RightCtrl())
+  if ctrl and not keyboard_ctrl_was_down and playing and not paused then
+    pause_playlist()
+  elseif not ctrl and keyboard_ctrl_was_down and playing and paused then
+    resume_playlist()
+  end
+  keyboard_ctrl_was_down = ctrl
+
+  local enter, keypad_enter
+  enter, keyboard_enter_was_down = pressed(r.ImGui_Key_Enter(), keyboard_enter_was_down)
+  keypad_enter, keyboard_keypad_enter_was_down = pressed(
+    r.ImGui_Key_KeypadEnter(), keyboard_keypad_enter_was_down)
+  if enter or keypad_enter then
+    if playing then stop_playlist(true) else play_or_resume(playlist) end
+  end
 end
 
 local function draw_regions(list)
@@ -694,6 +899,7 @@ local function loop()
       if region and math.abs(region.start_pos - target_end) < 0.000001 then
         if position >= target_end then
           step, target_start, target_end = next_index, region.start_pos, region.end_pos
+          if not playing_playlist.selection_pending then playing_playlist.selected_step = step end
           expected_end = now + (target_end - position) / r.Master_GetPlayRate(project) + 1
         end
         last_position = position
@@ -711,11 +917,14 @@ local function loop()
       last_position = position
     end
   end
+  poll_midi()
   r.ImGui_SetNextWindowSize(ctx, 270, 480, r.ImGui_Cond_FirstUseEver())
   local visible, open = r.ImGui_Begin(ctx, 'Playback Playlist ' .. version .. '', true)
   if visible then
+    name_input_active = false
     local list = regions()
     draw(list)
+    handle_keyboard()
     local main_x, main_y = r.ImGui_GetWindowPos(ctx)
     local _, main_height = r.ImGui_GetWindowSize(ctx)
     r.ImGui_End(ctx)

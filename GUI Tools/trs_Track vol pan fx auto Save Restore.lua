@@ -1,6 +1,6 @@
 -- @description Track Volume Pan & Automation Save/Restore (ReaImGui)
 -- @author Taras Umanskiy
--- @version 1.4
+-- @version 1.4.1
 -- @provides [main] .
 -- @link https://github.com/Tarasmetal/ReaScripts
 -- @donation https://vk.com/Tarasmetal
@@ -8,6 +8,8 @@
 -- Имеет GUI (ReaImGui) с 4 слотами снэпшотов (A/B/C/D), гибкой областью действия (All / Selected tracks, Master),
 -- надежной привязкой по GUID треков, отдельной кнопкой сброса (Reset Only) и индикацией состояния.
 -- @changelog
+--  v.1.4.1 + Исправлено восстановление FX мастера: удалено принудительное включение всех эффектов после Restore.
+--  + Состояние offline восстанавливается перед bypass, чтобы сохранить исходное состояние включения FX.
 --  + Добавлен чекбокс "Reset after Save" (включен по умолчанию; если снять галочку, настройки после сохранения не сбрасываются).
 --  + Добавлена привязка к трекам по уникальному GUID вместо порядкового индекса (с обратной совместимостью).
 --  + Добавлена поддержка 4 независимых слотов снэпшотов (A, B, C, D) для быстрого A/B сравнения миксов.
@@ -19,7 +21,7 @@
 --  + Добавлена кнопка быстрого отката (Undo).
 --  + Нативный байпас FX без изменения пользовательского выделения треков и жесткой привязки к SWS.
 
-local SCRIPT_TITLE = "Track Snapshots & Reset by Taras Umanskiy v1.4"
+local SCRIPT_TITLE = "Track Snapshots & Reset by Taras Umanskiy v1.4.1"
 local EXT_SECTION = "TRS_TRACK_MIX_SNAP"
 
 -- Проверка наличия ReaImGui
@@ -478,21 +480,12 @@ local function restore_mix()
           local fx = fx_idx - 1
           local fx_count = reaper.TrackFX_GetCount(tr)
           if fx >= 0 and fx < fx_count then
-            reaper.TrackFX_SetEnabled(tr, fx, enabled == 1)
             reaper.TrackFX_SetOffline(tr, fx, offline == 1)
+            reaper.TrackFX_SetEnabled(tr, fx, enabled == 1)
           end
           restored_tracks_set[tr] = true
         end
       end
-    end
-  end
-
-  -- Включаем мастер FX обратно, если было выключено
-  if flag_include_master == 1 or flag_fx == 1 then
-    local master = reaper.GetMasterTrack(0)
-    local m_fx_count = reaper.TrackFX_GetCount(master)
-    for fx = 0, m_fx_count - 1 do
-      reaper.TrackFX_SetEnabled(master, fx, true)
     end
   end
 
