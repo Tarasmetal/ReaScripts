@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<index version="1" name="Taras Scripts" commit="ebbdf0c49c771ea560f0642e2cb2f29c6c91b294">
+<index version="1" name="Taras Scripts" commit="96f541130e388f876df5a60aae1f71c36605fa7e">
   <category name="GUI Tools">
     <reapack name="trs_Action List and toolbars Command ID Fixer.lua" type="script" desc="Action List and toolbars Command ID Fixer">
       <metadata>
@@ -780,6 +780,21 @@ v.4.8
 + Нативный байпас FX без изменения пользовательского выделения треков и жесткой привязки к SWS.]]></changelog>
         <source main="main">https://github.com/Tarasmetal/ReaScripts/raw/26897153268484b37d427b2bb37f3ecdf70945eb/GUI%20Tools/trs_Track%20vol%20pan%20fx%20auto%20Save%20Restore.lua</source>
       </version>
+      <version name="1.4.1" author="Taras Umanskiy" time="2026-12-14T21:39:49Z">
+        <changelog><![CDATA[v.1.4.1 + Исправлено восстановление FX мастера: удалено принудительное включение всех эффектов после Restore.
++ Состояние offline восстанавливается перед bypass, чтобы сохранить исходное состояние включения FX.
++ Добавлен чекбокс "Reset after Save" (включен по умолчанию; если снять галочку, настройки после сохранения не сбрасываются).
++ Добавлена привязка к трекам по уникальному GUID вместо порядкового индекса (с обратной совместимостью).
++ Добавлена поддержка 4 независимых слотов снэпшотов (A, B, C, D) для быстрого A/B сравнения миксов.
++ Хранение снэпшотов прямо внутри проекта (ProjExtState) с резервной копией в текстовые файлы.
++ Добавлен выбор области действия (Scope): Все треки / Только выделенные треки.
++ Добавлены опции включения Master Track и исключения треков-папок (Ignore Folders).
++ Добавлена отдельная кнопка "Reset" для мгновенного сброса без перезаписи сохраненных снэпшотов.
++ Добавлен статус-индикатор активного слота (время сохранения и количество треков).
++ Добавлена кнопка быстрого отката (Undo).
++ Нативный байпас FX без изменения пользовательского выделения треков и жесткой привязки к SWS.]]></changelog>
+        <source main="main">https://github.com/Tarasmetal/ReaScripts/raw/96f541130e388f876df5a60aae1f71c36605fa7e/GUI%20Tools/trs_Track%20vol%20pan%20fx%20auto%20Save%20Restore.lua</source>
+      </version>
     </reapack>
     <reapack name="trs_VST Macro Linker.jsfx" type="effect" desc="VST Macro Linker">
       <metadata>
@@ -886,6 +901,12 @@ ProjectFolder=/path/to/folder/\par}
         <source main="main" type="script" file="trs_Playback Playlist.lua">https://github.com/Tarasmetal/ReaScripts/raw/b9a657cba9c758174036a056e1a403b425deae8b/Web%20Interfaces/trs_Playback%20Playlist.lua</source>
         <source main="main" type="script" file="trs_Playback Playlist Web.lua">https://github.com/Tarasmetal/ReaScripts/raw/b9a657cba9c758174036a056e1a403b425deae8b/Web%20Interfaces/trs_Playback%20Playlist%20Web.lua</source>
         <source file="trs_Playback_Playlist.html">https://github.com/Tarasmetal/ReaScripts/raw/b9a657cba9c758174036a056e1a403b425deae8b/Web%20Interfaces/trs_Playback_Playlist.html</source>
+      </version>
+      <version name="0.3.0" author="Taras Umanskiy" time="2026-12-14T21:39:49Z">
+        <changelog><![CDATA[Requires ReaImGui. Playlists are stored in PlaybackList beside the project file.]]></changelog>
+        <source main="main" type="script" file="trs_Playback Playlist.lua">https://github.com/Tarasmetal/ReaScripts/raw/96f541130e388f876df5a60aae1f71c36605fa7e/Web%20Interfaces/trs_Playback%20Playlist.lua</source>
+        <source main="main" type="script" file="trs_Playback Playlist Web.lua">https://github.com/Tarasmetal/ReaScripts/raw/96f541130e388f876df5a60aae1f71c36605fa7e/Web%20Interfaces/trs_Playback%20Playlist%20Web.lua</source>
+        <source file="trs_Playback_Playlist.html">https://github.com/Tarasmetal/ReaScripts/raw/96f541130e388f876df5a60aae1f71c36605fa7e/Web%20Interfaces/trs_Playback_Playlist.html</source>
       </version>
     </reapack>
   </category>
